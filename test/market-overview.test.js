@@ -12,7 +12,7 @@ const {
 const { parseHydratedMostActive, selectMostActiveResponse, isRenderableActiveRow } = require('../lib/settrade-active-hydration');
 const { createMarketOverviewSafety: createSafety, explicitAccessDenial } = require('../server/market-overview-safety');
 const { createMarketOverviewService } = require('../server/market-overview-service');
-const { createSettradeService: createService } = require('../server/settrade-service');
+const { createSettradeService: createService, LINKS } = require('../server/settrade-service');
 const { createTfexHomeSource } = require('../server/tfex-home-source');
 const { PROVIDER_POLICIES } = require('../server/reliability');
 
@@ -139,7 +139,7 @@ test('AOM contract: legacy cached quantities without provenance cannot become a 
   assert.equal(value.fieldStatus.activeValue.reason, 'QUANTITY_PROVENANCE_UNVERIFIED'); assert.equal(calls, 0);
 });
 
-function freshnessHarness({ start = '2026-10-20T22:20:00+07:00', longCache = false } = {}) {
+function freshnessHarness({ start = '2026-10-20T22:20:00+07:00', longCache = false, create = createService, cacheStatus = 'hit' } = {}) {
   let clock = Date.parse(start), calls = 0;
   const bodies = new Map();
   const fetchImpl = async url => { calls++; return htmlResponse(bodies.get(String(url)) ?? responseFor(url)); };
@@ -147,9 +147,9 @@ function freshnessHarness({ start = '2026-10-20T22:20:00+07:00', longCache = fal
   let cached;
   const cache = longCache ? { async get(key, policy, load) {
     if (!cached) cached = await load();
-    return { value: cached, meta: { status: 'hit' } };
+    return { value: cached, meta: { status: cacheStatus } };
   } } : undefined;
-  const service = createService({ fetchImpl, safety, now: () => clock, ...(cache ? { cache } : {}) });
+  const service = create({ fetchImpl, safety, now: () => clock, ...(cache ? { cache } : {}) });
   return { service, bodies, calls: () => calls, time: value => { clock = typeof value === 'string' ? Date.parse(value) : value; } };
 }
 
@@ -462,26 +462,176 @@ test('Most Active regression: a holiday snapshot stays PASS independently of ext
   assert.equal(cached.fieldStatus.tfex.freshness, 'LKG'); assert.equal(h.calls(), calls);
 });
 
-test('Most Active regression: holiday failure and cache hits keep the original 30-minute LKG deadline', async () => {
-  const h = freshnessHarness({ start: '2026-11-15T12:00:00+07:00' });
+test('Most Active regression: weekend failure retains 168-hour bounded LKG without cache-hit renewal', async () => {
+  const h = freshnessHarness({ start: '2026-11-13T16:40:00+07:00' });
   const activeUrl = 'https://www.settrade.com/th/equities/market-summary/top-ranking/most-active-value';
   h.bodies.set(activeUrl, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '13 พ.ย. 2569 16:40:00'));
-  h.bodies.set('https://www.tfex.co.th/th/home', tfexHtmlAt('2026-11-15T12:00:00+07:00'));
-  const first = (await h.service.getOverview()).value.fieldStatus.activeValue;
+  const first = (await h.service.getOverview()).value;
+  assert.equal(first.fieldStatus.activeValue.state, 'PASS');
   h.bodies.set(activeUrl, '<h1>Most Active Value</h1><p>Symbol no data</p>');
-  h.time('2026-11-15T12:06:00+07:00');
-  assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'LKG');
-  const calls = h.calls(); h.time('2026-11-15T12:07:00+07:00');
-  assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.fetchedAt, first.fetchedAt);
+  h.time('2026-11-15T12:00:00+07:00');
+  const retained = (await h.service.getOverview()).value;
+  assert.equal(retained.fieldStatus.activeValue.state, 'LKG');
+  assert.deepEqual(retained.activeValue, first.activeValue);
+  assert.equal(retained.fieldStatus.activeValue.fetchedAt, first.fieldStatus.activeValue.fetchedAt);
+  assert.equal(retained.fieldStatus.activeValue.sourceUpdatedAt, first.fieldStatus.activeValue.sourceUpdatedAt);
+  assert.equal(retained.fieldStatus.activeValue.freshness, 'LKG');
+  const calls = h.calls(); h.time('2026-11-15T12:01:00+07:00');
+  const cached = (await h.service.getOverview()).value;
+  assert.equal(cached.fieldStatus.activeValue.state, 'LKG');
+  assert.equal(cached.fieldStatus.activeValue.fetchedAt, first.fieldStatus.activeValue.fetchedAt);
   assert.equal(h.calls(), calls);
-  h.time('2026-11-15T12:29:59+07:00');
-  assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'LKG');
-  const beforeExpiryCalls = h.calls(); h.time('2026-11-15T12:30:00+07:00');
-  assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'LKG');
-  h.time('2026-11-15T12:30:00.001+07:00'); const expired = (await h.service.getOverview()).value;
-  assert.equal(expired.fieldStatus.activeValue.state, 'UNAVAILABLE'); assert.deepEqual(expired.activeValue, []);
-  assert.equal(h.calls(), beforeExpiryCalls);
+  h.time('2026-11-16T00:01:00+07:00');
+  const tradingDay = (await h.service.getOverview()).value;
+  assert.equal(tradingDay.fieldStatus.activeValue.state, 'UNAVAILABLE');
+  assert.deepEqual(tradingDay.activeValue, []);
 });
+
+test('Most Active regression: consecutive April holidays retain the last accepted session after 30 minutes', async () => {
+  const h = freshnessHarness({ start: '2026-04-10T16:40:00+07:00' });
+  const activeUrl = 'https://www.settrade.com/th/equities/market-summary/top-ranking/most-active-value';
+  h.bodies.set(activeUrl, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '10 เม.ย. 2569 16:40:00'));
+  const first = (await h.service.getOverview()).value;
+  assert.equal(first.fieldStatus.activeValue.state, 'PASS');
+  h.bodies.set(activeUrl, '<h1>Most Active Value</h1><p>Symbol no data</p>');
+  h.time('2026-04-15T12:00:00+07:00');
+  const retained = (await h.service.getOverview()).value;
+  assert.equal(retained.fieldStatus.activeValue.state, 'LKG');
+  assert.deepEqual(retained.activeValue, first.activeValue);
+  assert.equal(retained.fieldStatus.activeValue.sourceUpdatedAt, first.fieldStatus.activeValue.sourceUpdatedAt);
+  assert.equal(retained.fieldStatus.activeValue.fetchedAt, first.fieldStatus.activeValue.fetchedAt);
+});
+
+test('Most Active regression: old source session does not regain 168-hour LKG on a later weekend', async () => {
+  const h = freshnessHarness({ start: '2026-11-13T16:40:00+07:00' });
+  const activeUrl = 'https://www.settrade.com/th/equities/market-summary/top-ranking/most-active-value';
+  h.bodies.set(activeUrl, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '13 พ.ย. 2569 16:40:00'));
+  assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'PASS');
+  h.bodies.set(activeUrl, '<h1>Most Active Value</h1><p>Symbol no data</p>');
+  h.time('2026-11-22T12:00:00+07:00');
+  const expired = (await h.service.getOverview()).value;
+  assert.equal(expired.fieldStatus.activeValue.state, 'UNAVAILABLE');
+  assert.deepEqual(expired.activeValue, []);
+});
+
+for (const day of ['2026-11-14T12:00:00+07:00', '2026-11-15T12:00:00+07:00']) {
+  test('Most Active retention: cached Friday fallback stays dated over closure: ' + day, async () => {
+    const h = freshnessHarness({ start: '2026-11-13T16:40:00+07:00', longCache: true, cacheStatus: 'stale' });
+    h.bodies.set(LINKS.activeValue, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '13 พ.ย. 2569 16:40:00'));
+    const first = (await h.service.getOverview()).value;
+    h.time(day);
+    const retained = (await h.service.getOverview()).value;
+    assert.equal(retained.fieldStatus.activeValue.state, 'LKG');
+    assert.equal(retained.fieldStatus.activeValue.fetchedAt, first.fieldStatus.activeValue.fetchedAt);
+    assert.equal(retained.fieldStatus.activeValue.sourceUpdatedAt, first.fieldStatus.activeValue.sourceUpdatedAt);
+    assert.equal(retained.fieldStatus.activeValue.freshnessVerified, false);
+    assert.match(retained.activeValueStatus, /ข้อมูลเก่าที่บันทึกล่าสุด/);
+    assert.equal(h.calls(), 5);
+  });
+}
+
+for (const offset of [1_799_999, 1_800_000, 1_800_001]) {
+  test('Most Active retention: ordinary trading-day receipt boundary ' + offset, async () => {
+    const start = '2026-11-17T10:00:00+07:00', h = freshnessHarness({ start });
+    h.bodies.set(LINKS.activeValue, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '17 พ.ย. 2569 10:00:00'));
+    const first = (await h.service.getOverview()).value;
+    h.bodies.set(LINKS.activeValue, '<h1>Most Active Value</h1><p>Symbol no data</p>');
+    h.time(Date.parse(start) + offset);
+    const value = (await h.service.getOverview()).value;
+    assert.equal(value.fieldStatus.activeValue.state, offset <= 1_800_000 ? 'LKG' : 'UNAVAILABLE');
+    if (offset <= 1_800_000) assert.equal(value.fieldStatus.activeValue.fetchedAt, first.fieldStatus.activeValue.fetchedAt);
+  });
+}
+
+test('Most Active retention: other SETTRADE fields still expire after 30 minutes on a holiday', async () => {
+  const start = '2026-11-15T12:00:00+07:00', h = freshnessHarness({ start });
+  h.bodies.set(LINKS.activeValue, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '13 พ.ย. 2569 16:40:00'));
+  await h.service.getOverview();
+  for (const url of [LINKS.overview, LINKS.nvdr, LINKS.investorType, LINKS.activeValue]) h.bodies.set(url, '<h1>No data</h1>');
+  h.time(Date.parse(start) + 1_800_000);
+  const retained = (await h.service.getOverview()).value;
+  for (const name of ['indices','breadth','closeSummary','nvdr','foreign']) assert.equal(retained.fieldStatus[name].state, 'LKG', name);
+  h.time(Date.parse(start) + 36 * 60000);
+  const expired = (await h.service.getOverview()).value;
+  for (const name of ['indices','breadth','closeSummary','nvdr','foreign']) assert.equal(expired.fieldStatus[name].state, 'UNAVAILABLE', name);
+  assert.equal(expired.fieldStatus.activeValue.state, 'LKG');
+});
+
+test('Most Active retention: a later weekend rejects a superseded session even below 168 hours', async () => {
+  const h = freshnessHarness({ start: '2026-11-16T16:40:00+07:00' });
+  h.bodies.set(LINKS.activeValue, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '16 พ.ย. 2569 16:40:00'));
+  await h.service.getOverview(); h.bodies.set(LINKS.activeValue, '<h1>No data</h1>');
+  h.time('2026-11-21T12:00:00+07:00');
+  const value = (await h.service.getOverview()).value;
+  assert.equal(value.fieldStatus.activeValue.state, 'UNAVAILABLE'); assert.deepEqual(value.activeValue, []);
+});
+
+test('Most Active retention: an unknown calendar year cannot extend LKG', async () => {
+  const start = '2027-12-31T23:50:00+07:00', h = freshnessHarness({ start });
+  h.bodies.set(LINKS.activeValue, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '30 ธ.ค. 2570 16:40:00'));
+  assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'PASS');
+  h.bodies.set(LINKS.activeValue, '<h1>No data</h1>'); h.time('2028-01-01T00:20:00+07:00');
+  assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'LKG');
+  h.time('2028-01-01T00:20:00.001+07:00');
+  assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'UNAVAILABLE');
+});
+
+for (const source of ['30 ก.พ. 2569 16:40:00', '16 พ.ย. 2569 16:40:00', '']) {
+  test('Most Active retention: invalid, future or missing source cannot seed holiday LKG: ' + source, async () => {
+    const h = freshnessHarness({ start: '2026-11-15T12:00:00+07:00' });
+    h.bodies.set(LINKS.activeValue, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', source));
+    assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'UNAVAILABLE');
+    h.bodies.set(LINKS.activeValue, '<h1>No data</h1>'); h.time('2026-11-15T12:06:00+07:00');
+    assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'UNAVAILABLE');
+  });
+}
+
+// No reviewed closure lasts a full seven days. Use a test-only holiday calendar
+// to isolate the numerical ceiling while exercising the real session validator,
+// source parser, cache and service. Production calendars are never mutated.
+function serviceWithWeekClosure() {
+  const { createRequire } = require('node:module'), { runInThisContext } = require('node:vm');
+  const policy = require('../server/automation-policy');
+  const calendar = { ...policy.CALENDAR, holidays: [...policy.CALENDAR.holidays, '11-09','11-10','11-11','11-12','11-13'] };
+  const testPolicy = { ...policy, tradingDay: day => policy.tradingDay(day, calendar), latestSession: now => policy.latestSession(now, calendar) };
+  function load(relative, overrides) {
+    const filename = path.join(__dirname, '..', 'server', relative), localRequire = createRequire(filename), module = { exports: {} };
+    runInThisContext('(function(require,module,exports){' + fs.readFileSync(filename, 'utf8') + '\n})', { filename })(
+      name => overrides[name] || localRequire(name), module, module.exports);
+    return module.exports;
+  }
+  const session = load('market-overview-session.js', { './automation-policy': testPolicy });
+  return load('settrade-service.js', { './automation-policy': testPolicy, './market-overview-session': session }).createSettradeService;
+}
+
+for (const age of [168 * 3600000 - 1, 168 * 3600000, 168 * 3600000 + 1]) {
+  for (const mode of ['failure', 'repeat-fetch', 'repeat-then-failure', 'cache-hit', 'pass-cache-hit']) {
+    test(`Most Active retention: ${mode} source-age ceiling ${age} ms (test holiday calendar)`, async () => {
+      const start = '2026-11-06T16:40:00+07:00';
+      const cacheHit = mode.endsWith('cache-hit');
+      const h = freshnessHarness({ start, create: serviceWithWeekClosure(), longCache: cacheHit,
+        cacheStatus: mode === 'cache-hit' ? 'stale' : 'hit' });
+      h.bodies.set(LINKS.activeValue, fixture('settrade-active-value.html').replace('20 ต.ค. 2569 22:19:18', '6 พ.ย. 2569 16:40:00'));
+      const first = (await h.service.getOverview()).value;
+      // A duplicate near the ceiling may refresh its receipt, never its source.
+      if (mode.startsWith('repeat')) {
+        h.time(Date.parse(start) + 167 * 3600000);
+        assert.equal((await h.service.getOverview()).value.fieldStatus.activeValue.state, 'PASS');
+      }
+      if (mode !== 'repeat-fetch') h.bodies.set(LINKS.activeValue, '<h1>No data</h1>');
+      h.time(Date.parse(start) + age);
+      const value = (await h.service.getOverview()).value;
+      assert.equal(value.fieldStatus.activeValue.state, age > 168 * 3600000 ? 'UNAVAILABLE'
+        : ['repeat-fetch', 'pass-cache-hit'].includes(mode) ? 'PASS' : 'LKG');
+      if (age <= 168 * 3600000) {
+        assert.deepEqual(value.activeValue, first.activeValue);
+        assert.equal(value.fieldStatus.activeValue.sourceUpdatedAt, first.fieldStatus.activeValue.sourceUpdatedAt);
+        if (!mode.startsWith('repeat')) assert.equal(value.fieldStatus.activeValue.fetchedAt, first.fieldStatus.activeValue.fetchedAt);
+      } else assert.deepEqual(value.activeValue, []);
+      if (cacheHit) assert.equal(h.calls(), 5);
+    });
+  }
+}
 
 test('Most Active regression: a restarted service can reacquire a holiday snapshot, but has no LKG during source failure', async () => {
   const activeUrl = 'https://www.settrade.com/th/equities/market-summary/top-ranking/most-active-value';

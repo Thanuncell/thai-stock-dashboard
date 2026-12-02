@@ -11,10 +11,20 @@ const {
 const { createMarketOverviewSafety, explicitAccessDenial } = require('./market-overview-safety');
 const { AOM_UNIT_BASIS, selectMostActiveResponse, isRenderableActiveRow, parseHydratedMostActive } = require('../lib/settrade-active-hydration');
 const { assessActiveSession, sourceMarketTime } = require('./market-overview-session');
+const { bangkokDay, tradingDay } = require('./automation-policy');
 const { sourceMarketDate } = require('./market-overview-time');
 const { createTfexHomeSource } = require('./tfex-home-source');
 const { TFEX_HOME_URL } = require('./tfex-home-parser');
 const { PROVIDER_POLICIES, createMemoryCache } = require('./reliability');
+
+const ACTIVE_CLOSED_LKG_MS = 168 * 60 * 60 * 1000;
+
+function withinActiveClosedRetention(reportedAsOf, checkedAt) {
+  if (tradingDay(bangkokDay(checkedAt)) !== false) return true;
+  const sourceClock = sourceMarketTime(reportedAsOf);
+  const age = sourceClock ? checkedAt - Date.parse(sourceClock) : NaN;
+  return Number.isFinite(age) && age >= 0 && age <= ACTIVE_CLOSED_LKG_MS;
+}
 
 const PATHS = Object.freeze([
   '/th/equities/market-summary/overview?market=SET',
@@ -166,9 +176,15 @@ function createSettradeService({
       return { value, status: status('PASS', record) };
     }
     const previous = lastKnownGood.get(name);
-    if (previous && now() >= previous.savedAt && now() - previous.savedAt <= fieldLkgTtlMs
-      && (name !== 'activeValue' || (sourceMarketTime(previous.reportedAsOf)
-        && Date.parse(sourceMarketTime(previous.reportedAsOf)) <= now()))) {
+    const checkedAt = now();
+    const sourceClock = name === 'activeValue' ? sourceMarketTime(previous?.reportedAsOf) : null;
+    const sourceAgeMs = sourceClock ? checkedAt - Date.parse(sourceClock) : NaN;
+    const closed = name === 'activeValue' && tradingDay(bangkokDay(checkedAt)) === false;
+    const lkgTtlMs = closed ? ACTIVE_CLOSED_LKG_MS : fieldLkgTtlMs;
+    if (previous && checkedAt >= previous.savedAt && checkedAt - previous.savedAt <= lkgTtlMs
+      && (name !== 'activeValue' || (Number.isFinite(sourceAgeMs) && sourceAgeMs >= 0
+        && (!closed || (sourceAgeMs <= ACTIVE_CLOSED_LKG_MS
+          && assessActiveSession(previous.reportedAsOf, { now: checkedAt, maxIntradayAgeMs: fieldLkgTtlMs }).accepted))))) {
       return {
         value: previous.value,
         status: status('LKG', previous, reason)
@@ -256,7 +272,8 @@ function createSettradeService({
     const foreignField = field('foreign', foreign, hasNumber(foreign), sourceMarketDate(foreign.date), reason(2, 'foreign', foreign));
     const activeSession = assessActiveSession(active.asOf, { now: now(), maxIntradayAgeMs: fieldLkgTtlMs });
     const activeValid = classifySettradeParse('activeValue', active) === 'ACCEPT'
-      && active.items.length > 0 && active.items.every(isRenderableActiveRow) && activeSession.accepted;
+      && active.items.length > 0 && active.items.every(isRenderableActiveRow) && activeSession.accepted
+      && withinActiveClosedRetention(active.asOf, now());
     const activeReason = reason(4, 'activeValue', active) || (!activeSession.accepted ? activeSession.reason : null);
     const unitsUnverified = active.items.some(row => row.sourceQuantities &&
       (row.sourceQuantities.value.unit === null || row.sourceQuantities.volume.unit === null));
@@ -327,7 +344,8 @@ function createSettradeService({
     const receipt = Date.parse(status.fetchedAt);
     let activeField;
     const quantityProvenance = ['HTML_LABELLED', 'EVIDENCE_SUPPORTED', 'UNVERIFIED'].includes(status.quantityStatus);
-    if (status.state === 'PASS' && session.accepted && quantityProvenance && Number.isFinite(receipt) && receipt <= now() && result.meta.status !== 'stale') {
+    if (status.state === 'PASS' && session.accepted && quantityProvenance && Number.isFinite(receipt) && receipt <= now() && result.meta.status !== 'stale'
+      && withinActiveClosedRetention(status.reportedAsOf, now())) {
       activeField = { value: result.value.activeValue, status: { ...status, sessionContext: session.context,
         freshness: session.context, freshnessVerified: false,
         sourceUpdatedAt: session.sourceAsOf, sourceTimeAgeMs: now() - Date.parse(session.sourceAsOf) } };
